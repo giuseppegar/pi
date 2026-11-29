@@ -61,6 +61,16 @@ Compaction can fail if the provider is unavailable or cannot accept the summariz
 
 See [Compaction Reference](compaction.md) for thresholds, retained boundaries, branch-summary behavior, and extension hooks.
 
+## Automatic project memory
+
+Project memory is on by default for saved sessions. Before each new request, Pi looks for matching titles and words in your project’s notes. It supplies up to four matching notes to the model as historical context, not as instructions. There is no separate model call for search.
+
+After an eligible exchange, Pi uses the current model in a separate, bounded request to extract explicit decisions, features, and open questions. This can incur model charges and sends the text of the latest user message and final reply, plus relevant existing notes, to the configured provider. It does not read your vault, tool output, or old sessions for extraction. Pi skips some likely credential patterns, but cannot recognize every secret pasted in chat.
+
+Notes are local Markdown in the agent directory under `memory/`, scoped to the canonical working directory. They include the source session and message IDs, wiki links to related notes, and a link to any decision they replace. A replaced decision remains on disk but no longer appears in normal retrieval. Extraction is automatic and may be wrong; review or edit the Markdown to correct it. Retrieved notes can appear in the session's prompt history, so review session exports as usual.
+
+Use `/memory list` to see the note directory and a sample of the saved files. Run `/memory disable` to stop retrieval and extraction for the current working directory without deleting notes, or `/memory enable` to turn them back on. Runs using `--no-session` or `--no-extensions` do not use project memory. There is no automatic import of older sessions.
+
 ## Control session storage
 
 By default, Pi stores sessions under `~/.pi/agent/sessions/`, grouped by working directory. Use `--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, or the `sessionDir` setting to choose another location. The CLI option has highest precedence.

@@ -175,6 +175,7 @@ import {
 import { piLogoLines, piWordmark, supportsPiLogo } from "./components/pi-logo.ts";
 import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
+import { showSecretsPanel, showSupabaseTables } from "./components/secrets-panel.ts";
 import { SessionSelectorComponent } from "./components/session-selector.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
@@ -679,6 +680,7 @@ export class InteractiveMode {
 	 * order. Reset removes only these, not pi's own overlays.
 	 */
 	private readonly extensionOverlays = new Map<OverlayHandle, () => void>();
+	private secretsPanelOpen = false;
 	private extensionTerminalInputSubscriptions = new Set<{
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined;
 		unsubscribe: () => void;
@@ -2815,7 +2817,9 @@ export class InteractiveMode {
 	private addExtensionTerminalInputListener(
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined,
 	): () => void {
-		const subscription = { handler, unsubscribe: this.ui.addInputListener(handler) };
+		// Raw input subscriptions must not receive credentials typed into the vault panel.
+		const filtered = (data: string) => (this.secretsPanelOpen ? undefined : handler(data));
+		const subscription = { handler: filtered, unsubscribe: this.ui.addInputListener(filtered) };
 		this.extensionTerminalInputSubscriptions.add(subscription);
 		return () => {
 			subscription.unsubscribe();
@@ -3412,9 +3416,30 @@ export class InteractiveMode {
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
-			if (!text) return;
+			if (!text || this.secretsPanelOpen) return;
 
 			// Handle commands
+			const vaultCommand = /^\/(secrets|supabase-tables)(?:\s|$)/.exec(text);
+			if (vaultCommand) {
+				this.editor.setText("");
+				const command = vaultCommand[1];
+				if (command === "secrets" && text !== "/secrets") {
+					this.showWarning("Use /secrets without arguments. Enter credentials only in the vault panel.");
+				} else if (this.session.isStreaming || this.session.isCompacting || this.session.isBashRunning) {
+					this.showWarning("Wait for the current operation to finish before opening the vault.");
+				} else {
+					this.secretsPanelOpen = true;
+					try {
+						const directory = path.resolve(getAgentDir(), "secrets");
+						const ui = this.createExtensionUIContext();
+						if (command === "secrets") await showSecretsPanel(directory, ui);
+						else await showSupabaseTables(directory, text.slice("/supabase-tables".length).trim(), ui);
+					} finally {
+						this.secretsPanelOpen = false;
+					}
+				}
+				return;
+			}
 			if (text === "/settings") {
 				this.showSettingsSelector();
 				this.editor.setText("");
@@ -7223,6 +7248,8 @@ export class InteractiveMode {
 	}
 
 	private handleDebugCommand(): void {
+		// Rendering the vault on demand could write a revealed value to the debug log.
+		if (this.secretsPanelOpen) return;
 		const width = this.ui.terminal.columns;
 		const height = this.ui.terminal.rows;
 		const allLines = this.ui.render(width);
