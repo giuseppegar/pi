@@ -42,6 +42,26 @@ On the stateless revision, the client:
 - asks for log messages at `logLevel` with every request, when that option is set.
 - pings with `server/discover`, as the revision has no `ping`.
 
+#### Extensions
+
+MCP extensions (such as `io.modelcontextprotocol/files` for file uploads) are declared in `capabilities.extensions`, which goes with every request; `serverCapabilities.extensions` holds what the server supports. Results of the extensions' own result types fail the request unless the request names `onExtensionResult`. Its handler receives the whole result, does what the extension asks for, and returns the `requestState` to continue with; the client sends the same request again (same params and headers, new id) with that `requestState`. If the handler throws, or a later attempt fails, nothing is sent again.
+
+```typescript
+const client = new McpClient({
+	name: "my-app",
+	version: "1.0.0",
+	capabilities: { extensions: { "io.modelcontextprotocol/files": { upload: {} } } },
+});
+await client.connect(transport);
+const result = await client.callTool("save_to_folder", args, {
+	onExtensionResult: async ({ resultType, uploads, requestState }, { signal }) => {
+		if (resultType !== "upload_required" || typeof requestState !== "string") throw new Error("Unexpected result");
+		await uploadFiles(uploads, signal); // the host checks the targets and sends the bytes
+		return { requestState };
+	},
+});
+```
+
 `listen(filter)` opens a `subscriptions/listen` stream, which such servers need to send notifications such as `notifications/tools/list_changed` to `onNotification` listeners. It resolves once the server acknowledged the stream, with the notification types it agreed to; `closed` settles when the stream ends and `close()` ends it.
 
 ### Stdio servers started elsewhere
@@ -181,6 +201,15 @@ for (const [name, entry] of Object.entries(file.mcpServers)) {
 ```
 
 `isMcpServerOverride(entry)` is true for entries without `command`, `url`, or `type`, which applications treat as overriding a few fields of a server defined in another file.
+
+`@earendil-works/pi-mcp/config-schema` has the same shape as a JSON Schema, built with [`@earendil-works/pi-schema`](../schema/README.md); the config types above are derived from it. `McpStdioServerSchema` and `McpHttpServerSchema` are closed entry schemas, for example for an editor schema of a config file. An application that adds fields of its own builds its entries from the property maps (`mcpStdioServerProperties`, `mcpHttpServerProperties`, `mcpServerBaseProperties`, `mcpOAuthProperties`) with the same pi-schema copy. It does not express the cross-field rules (transport selection, port agreement, `cimd`): `validateMcpServerConfig` stays the check for loaded files.
+
+```typescript
+import { mcpServerBaseProperties, mcpStdioServerProperties } from "@earendil-works/pi-mcp/config-schema";
+import { bool, obj, opt } from "@earendil-works/pi-schema";
+
+const StdioEntrySchema = obj({ ...mcpStdioServerProperties, ...mcpServerBaseProperties, shared: opt(bool()) });
+```
 
 ## Supported protocol surface
 
