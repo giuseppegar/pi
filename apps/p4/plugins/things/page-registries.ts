@@ -1,20 +1,23 @@
 // The things plugin's page registries, the part of its web facet (`web.tsx`) that holds no component, so a Node test
-// loads it on a host of its own: the registries every kind's plugin contributes to (`p4.things.pages`,
-// each kind's page entry; `p4.things.workspace-pages`, each workspace kind's;
-// `p4.things.plugin-titles`, the add dialog's headings; `p4.things.interface-headings`
-// and `p4.things.interface-views`, each plugin's per interface; `p4.things.page-holds`,
-// the page's holds; `p4.things.apps`, every app), its own texts, its heading and the look of its
-// workspace kinds (Pi and a plain workspace).
+// loads it on a host of its own: the registries every kind's plugin contributes to (`pi.things.pages`,
+// each kind's page entry; `pi.things.workspace-pages`, each workspace kind's;
+// `pi.things.plugin-titles`, the add dialog's headings; `pi.things.interface-headings`
+// and `pi.things.interface-views`, each plugin's per interface; `pi.things.page-holds`,
+// the page's holds; `pi.things.apps`, every app; `pi.things.recommended`, what "+ New" puts first, by place kind), its
+// own texts, its heading and the look of its workspace kind, Pi.
 
 import { type FacetHost, type FacetSelf, type P4Principal, Translations } from "@earendil-works/p4/v1";
 import { FolderIcon } from "@earendil-works/p4/v1/web";
 import { serveApps } from "./apps.ts";
 import { collectedByKey, collectedByPlugin } from "./collect.ts";
+import { byKind, MakeElsewhere } from "./make-elsewhere.ts";
 import { messages } from "./messages.ts";
 import { MoveOptions } from "./move-options.ts";
 import { servePageHolds } from "./page-holds.ts";
 import { page } from "./page-messages.ts";
+import { PiSettings, piSettingsOf } from "./pi-settings.ts";
 import { thingsPlugin } from "./plugin.ts";
+import { byPlace, Recommended } from "./recommended.ts";
 import {
 	InterfaceHeadings,
 	InterfaceViews,
@@ -25,7 +28,7 @@ import {
 	workspacePage,
 } from "./thing-page.ts";
 import { serveViewRegistries } from "./views.ts";
-import { Pi, Plain } from "./workspace.ts";
+import { Pi } from "./workspace.ts";
 
 /** Serves the page registries on `host` and contributes the things plugin's own entries and texts through `self`. */
 export function servePageRegistries(host: FacetHost<P4Principal>, self: FacetSelf): void {
@@ -47,8 +50,10 @@ export function servePageRegistries(host: FacetHost<P4Principal>, self: FacetSel
 	serveViewRegistries(host);
 	serveApps(host);
 	servePageHolds(host);
+	host.serve(Recommended, { compose: (table) => byPlace(table.flatMap(({ value }) => value)) });
+	host.serve(MakeElsewhere, { compose: (table) => byKind(table.flatMap(({ value }) => value)) });
+	host.serve(PiSettings, { compose: (table) => piSettingsOf(table.map(({ value }) => value)) });
 	pluginTitle(self, { plugin: thingsPlugin.name, title: messages.message("workspaces"), Icon: FolderIcon });
-	workspacePage(self, Pi, { title: messages.message("pi"), Icon: FolderIcon });
-	workspacePage(self, Plain, { title: messages.message("plainWorkspace"), Icon: FolderIcon });
+	workspacePage(self, Pi, { title: messages.message("root"), Icon: FolderIcon });
 	self.contribute(Translations, [...messages.translations, ...page.translations]);
 }

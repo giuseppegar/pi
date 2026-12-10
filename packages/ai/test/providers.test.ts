@@ -70,7 +70,7 @@ describe("builtin providers", () => {
 			expect(list.length).toBeGreaterThan(0);
 			expect(list.every((m) => m.provider === provider.id)).toBe(true);
 		}
-		expect(getBuiltinModel("radius", "balanced")).toMatchObject({
+		expect(getBuiltinModel("radius", "deepseek-v4.1-flash")).toMatchObject({
 			api: "pi-messages",
 			provider: "radius",
 		});
@@ -214,7 +214,7 @@ describe("builtin providers", () => {
 			["anthropic", "claude-sonnet-4-6"],
 			["google", "gemini-2.5-pro"],
 			["opencode", "gpt-5.2"],
-			["opencode", "claude-sonnet-4-5"],
+			["opencode", "claude-sonnet-4-6"],
 			["github-copilot", "claude-sonnet-4.6"],
 			["github-copilot", "grok-4.7"],
 			// #12658

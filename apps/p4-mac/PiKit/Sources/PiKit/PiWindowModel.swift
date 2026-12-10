@@ -3,9 +3,11 @@
 // What the window shows is one explicit state machine (WindowState.swift, ERNDL-1474's "The window's states" with
 // ERNDL-1185's "Recovery"), which the model moves with what happens and whose effects it runs: the ones done at once in
 // `apply` (a load, the app's `hello` through the bridge, HostBridge.swift, the pointer given again), the ones that take
-// time in the current run's task group, which brings their results back as events. A result of a sign-in before, or of
+// time in the current run's task group, which brings their results back as events (with no run going on they are
+// dropped, and a load waits: the next run starts a sign-in step over and the load). A result of a sign-in before, or of
 // a run given up, belongs to no window any more and is dropped. So the model signs in (asks the Pi's command channel
-// for its origin, every second while no Pi answers: the app never starts one; checks the sign-in kept in the Pi's own
+// for its origin, every second while no Pi answers: the window starts none, the app's start is LocalPi.swift's, whose
+// end ends the wait at once; checks the sign-in kept in the Pi's own
 // data store, PiDataStore.swift, and redeems an owner link only when none is kept or the kept one is refused,
 // PageSignIn.swift), and loads the window's last known route (the Pi's root when there is none) once the window's safe
 // areas are measured, so the app has values to answer the page's `hello` with. The page shows by itself only once it
@@ -36,39 +38,49 @@
 //   script's. A page's document is gone, not shown: no `navigationEnded` then.
 // - `navigationEnded(settled: false)`: WebKit is still loading, another navigation under way, also one whose start
 //   went unseen (WebPage's events of a load that failed end with it).
-// - `route` (in `lost`, `signInStarted` and `runStarted`) is the address of the Pi's document the web view shows, path,
+// - `route` (in `lost` and `signInStarted`) is the address of the Pi's document the web view shows, path,
 //   query and fragment: its history's current entry's, not a load's not yet committed.
 // - The bridge's scripts: the latest `hello` that ran, or can no longer fail (the bridge fell silent with it on its
 //   way, or said none), is `delivered`; a script sent since the latest `hello` that failed is `scriptFailed`
-//   (HostBridge.swift).
+//   (HostBridge.swift), unless the web view has no address then: the page's process ended, which is `crashed` alone.
+//   WebKit fails the scripts under way, and any sent until a new process starts, before WebPage reports the end
+//   (measured): taken as `scriptFailed`, a covered page's script and its fresh `hello` gave the fallback `notReady`
+//   before the crash could reload the page (CI, 2026-12-09).
 // - The page's bridge: `hello`, a `hello` in another version, `bye`, `ready` and `signedOut` (a page with no sign-in,
 //   to the capability `signIn`) are the table's events of those names.
 // - `slow`: 8 s after the window entered `loading`, while it stays there.
-// - SwiftUI starting the window's task again (`run`) is `runStarted`: the run before is given up, with its effects.
+// - SwiftUI starting the window's task again (`run`) is `runStarted`: the run before is given up, with its effects,
+//   and the window picks up where it is (`run()`).
 // - The person's Reload (on the fallback or a slow cover) and Sign in (on a signed-out one) are `signInStarted`, Show
 //   anyway is `showAnyway`.
 // - The Pi's windows signing in at the same time redeem owner links one at a time, and a window whose turn comes
 //   reuses a sign-in another kept meanwhile (SignInGroup.swift).
-//
-// Known limit: SwiftUI starting a window's task again while its owner link's post is under way loads a new sign-in
-// document over the one whose script would keep the answer; the Pi's sign-in stays unused on `/me`, and the new run
-// redeems another link (Astra, review round 40: ordering the new load after the post would hold every restart).
 import AppKit
 import Observation
 import OSLog
 import WebKit
+
+/// The Pi the app shows, as p4 names it.
+enum PiChoice: Equatable {
+	/// The default Pi: `p4` with no `--dir`.
+	case defaultPi
+	/// The Pi in a chosen data directory: `p4 --dir <path>`.
+	case directory(URL)
+}
 
 @MainActor
 @Observable
 final class PiWindowModel {
 	/// The window's table: its state, and what recovery reads.
 	private(set) var machine = WindowMachine()
-	/// How many runs started: only the latest follows the page's navigations.
-	@ObservationIgnored private var runs = 0
-	/// How many sign-ins started (each run starts one): an effect's result counts only in the sign-in that asked.
+	/// How many runs started: only the latest does the window's effects and ends its sign-in (`follow(signing:)`).
+	@ObservationIgnored private(set) var runs = 0
+	/// How many sign-ins started: an effect's result counts only in the sign-in that asked.
 	@ObservationIgnored private var signIns = 0
 	/// The current run's effects that take time, which its task group runs; none after it ended.
 	@ObservationIgnored private var pending: AsyncStream<Pending>.Continuation?
+	/// When the 8 s of the window's latest entry into `loading` are over.
+	@ObservationIgnored private var slowAt = ContinuousClock.now
 	/// How many times the window entered `loading`: the 8 s count only for the latest.
 	@ObservationIgnored private var loadings = 0
 	/// The page's light or dark preference, as it said last.
@@ -92,18 +104,32 @@ final class PiWindowModel {
 
 	private static let log = Logger(subsystem: "com.earendil.pi", category: "window")
 
-	/// The data directory of the Pi the app shows: the user default `PiDataDirectory` (as `p4 --dir`), else the
-	/// default Pi's, `~/.pi/p4/default`.
-	static var dataDirectory: URL {
-		if let path = UserDefaults.standard.string(forKey: "PiDataDirectory") {
-			return URL(filePath: (path as NSString).expandingTildeInPath, directoryHint: .isDirectory)
-		}
-		return URL.homeDirectory.appending(path: ".pi/p4/default", directoryHint: .isDirectory)
+	isolated deinit {
+		follower?.cancel()
+		if let localFollower { localPi?.unfollow(localFollower) }
 	}
 
-	/// The model of a window showing the Pi in `dataDirectory` (the one the app shows by default); a link to another
-	/// site goes to `open` (the person's browser).
-	init(dataDirectory: URL = PiWindowModel.dataDirectory, open: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }) {
+	/// The Pi the app shows: the one in the data directory the user default `PiDataDirectory` names (as `p4 --dir`),
+	/// else the default Pi.
+	static var choice: PiChoice {
+		guard let path = UserDefaults.standard.string(forKey: "PiDataDirectory") else { return .defaultPi }
+		return .directory(URL(filePath: (path as NSString).expandingTildeInPath, directoryHint: .isDirectory))
+	}
+
+	/// The data directory of the Pi the app shows (`choice`): the default Pi's is `~/.pi/p4/default`.
+	static var dataDirectory: URL {
+		switch choice {
+		case .directory(let directory): directory
+		case .defaultPi: URL.homeDirectory.appending(path: ".pi/p4/default", directoryHint: .isDirectory)
+		}
+	}
+
+	/// The model of a window showing the Pi in `dataDirectory` (the one the app shows by default), which `localPi`
+	/// starts (none: nothing starts it); a link to another site goes to `open` (the person's browser).
+	init(
+		dataDirectory: URL = PiWindowModel.dataDirectory, localPi: LocalPi? = nil,
+		open: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
+	) {
 		// Resolved once, for the channel and the store alike: a link moved meanwhile cannot sign another Pi in here.
 		let directory = piDataDirectory(dataDirectory)
 		channel = CommandChannel(dataDirectory: directory)
@@ -119,9 +145,28 @@ final class PiWindowModel {
 		page.isInspectable = true
 		bridge.page = page
 		bridge.onMessage = { [weak self] message in self?.received(message) }
-		bridge.onScript = { [weak self] outcome in self?.apply(outcome == .delivered ? .delivered : .scriptFailed) }
+		bridge.onScript = { [weak self] outcome in self?.scriptEnded(outcome) }
 		tracker.onChange = { [weak self] areas in self?.measured(areas) }
+		follower = Self.follow(page, for: self)
+		self.localPi = localPi
+		localFollower = localPi?.follow { [weak self] state in self?.localPiChanged(state) }
 	}
+
+	/// What starts the Pi this window shows, if anything.
+	@ObservationIgnored private(set) var localPi: LocalPi?
+	@ObservationIgnored private var localFollower: UUID?
+
+	/// A start that ended ends the window's wait for the Pi at once, in the same turn: its cover never shows the
+	/// start's end over a Pi that is there by now, and the page comes up to a second sooner. The wait it ends counts no
+	/// more: each wait is numbered, and only the latest one's second counts (else the second of this one would end the
+	/// next wait too, and two would ask in turn from then on: Astra, review round 1).
+	private func localPiChanged(_ local: LocalPiState) {
+		guard case .started = local, case .waitingForPi = state, pending != nil else { return }
+		apply(.waited)
+	}
+
+	/// How many waits for the Pi began: only the latest one's second counts.
+	@ObservationIgnored private var waits = 0
 
 	/// The window is there: measure it, drag it, pass the full-screen bar's clicks on, until it closes.
 	func attach(to window: NSWindow) {
@@ -129,10 +174,10 @@ final class PiWindowModel {
 		guard self.window !== window else { return }
 		if self.window != nil { detach() }
 		self.window = window
-		// No window tabs until the app draws its own (ERNDL-1207): a tab bar grows the bar the titlebar area is
-		// measured from, and its tabs would be the page's to answer for (Opus, review round 25). The app turns
-		// automatic tabbing off before its first window (PiApp.swift: windows tabbed before their model is attached
-		// stay so, Opus, review round 26); this window never joins one either.
+		// No window tabs: any tabs are the page's (ERNDL-1107), and a tab bar would grow the bar the titlebar area is
+		// measured from (Opus, review round 25). The app turns automatic tabbing off before its first window
+		// (PiApp.swift: windows tabbed before their model is attached stay so, Opus, review round 26); this window
+		// never joins one either.
 		window.tabbingMode = .disallowed
 		window.appearance = Self.look(of: appearance)
 		// The window keeps the system's background: one of its own (the page's colour) makes AppKit paint the bar's row
@@ -167,9 +212,15 @@ final class PiWindowModel {
 		window = nil
 	}
 
-	/// Signs in to the Pi and follows the page's navigations, running the state's effects, as long as the window is
-	/// open; one run at a time, the one before given up.
+	/// Signs in to the Pi and runs the state's effects as long as the window is open (the page's navigations are
+	/// followed for the model's life: `follow`); one run at a time, the one before given up. A run started again
+	/// (SwiftUI's task) picks the window up as it is: the page, the signed-out cover and the fallback stay; a sign-in
+	/// step whose effect the run before took with it starts over, once this window's owner link post under way ended
+	/// (its sign-in kept in its document, not spent: owner, 2026-12-05); a window still measuring loads its route once
+	/// it is measured.
 	func run() async {
+		// A task SwiftUI gave up before it began starts nothing (Astra, review round 52).
+		guard !Task.isCancelled else { return }
 		runs += 1
 		let run = runs
 		let (effects, queue) = AsyncStream.makeStream(of: Pending.self)
@@ -179,17 +230,34 @@ final class PiWindowModel {
 			queue.finish()
 			if run == runs {
 				pending = nil
-				// A route this run signed in to but did not load is loaded by no other run (a measurement after it
-				// ended): the next run signs in anew.
-				if case .measuring = state { apply(.signInStarted(route: nil)) }
 				// Closed, or its task given up: it signs in no more.
 				follow(signing: false)
 			}
 		}
-		apply(.runStarted(route: route))
+		if let post { _ = await post.value }
+		// Given up or replaced while it waited: the run after it picks the window up (Astra, review round 52).
+		guard !Task.isCancelled, run == runs else { return }
+		apply(.runStarted)
+		let deferred = deferredLoad
+		deferredLoad = nil
+		switch state {
+		case .loading:
+			// The run before took its timer with it: what is left of the 8 s counts on (Astra, review round 52).
+			pending?.yield(.slow(loading: loadings, at: slowAt, run: runs))
+			// A load asked while no run went on (a crash's reload, say): started now, unless a navigation is under way:
+			// its commit drops the load, its failure starts it (Astra, review round 55); one that never ends leaves it
+			// to the 8 s cover's Reload.
+			if let deferred {
+				if page.isLoading { deferredLoad = deferred } else { start(deferred) }
+			}
+		case .measuring where tracker.current != nil:
+			// Measured while no run went on: the route loads now.
+			apply(.measured)
+		default:
+			break
+		}
 		// The effects are the run's children: given up with it, their results dropped.
 		await withDiscardingTaskGroup { group in
-			group.addTask { await self.followNavigations(run) }
 			for await effect in effects {
 				group.addTask { await self.perform(effect) }
 			}
@@ -210,25 +278,32 @@ final class PiWindowModel {
 		apply(.showAnyway)
 	}
 
-	/// What the current run's task group runs: an effect that takes time and the sign-in that asked for it, or the
-	/// 8 s of the window's `loading` numbered `loading`.
+	/// What the current run's task group runs: an effect that takes time and the sign-in that asked for it, the
+	/// second of the wait for the Pi numbered `wait`, or the 8 s of the window's `loading` numbered `loading`.
 	private enum Pending {
-		case effect(WindowState.Effect, signIn: Int)
-		case slow(loading: Int)
+		case effect(WindowState.Effect, signIn: Int, run: Int)
+		case wait(wait: Int, signIn: Int, run: Int)
+		case slow(loading: Int, at: ContinuousClock.Instant, run: Int)
 	}
 
 	/// Runs `pending` and applies its result, if it still counts.
 	private func perform(_ pending: Pending) async {
 		switch pending {
-		case .effect(let effect, let signIn):
+		case .effect(let effect, let signIn, let run):
 			// A sign-in anew gave up this one: its effects neither start nor count (a link redeemed for nothing would
-			// use up another window's).
-			guard !Task.isCancelled, signIn == signIns, let event = await result(of: effect, signIn), !Task.isCancelled,
-				signIn == signIns
+			// use up another window's); nor do a run's after another replaced it (Astra, review round 53).
+			guard !Task.isCancelled, signIn == signIns, run == runs, let event = await result(of: effect, signIn),
+				!Task.isCancelled, signIn == signIns, run == runs
 			else { return }
 			apply(event)
-		case .slow(let loading):
-			guard (try? await Task.sleep(for: Self.slowAfter)) != nil, loading == loadings else { return }
+		case .wait(let wait, let signIn, let run):
+			guard (try? await Task.sleep(for: .seconds(1))) != nil, wait == waits, signIn == signIns, run == runs else {
+				return
+			}
+			apply(.waited)
+		case .slow(let loading, let at, let run):
+			// A run replaced keeps no timer (Astra, review round 54); the next one schedules what is left of it.
+			guard (try? await Task.sleep(until: at)) != nil, loading == loadings, run == runs else { return }
 			apply(.slow)
 		}
 	}
@@ -241,13 +316,12 @@ final class PiWindowModel {
 		switch effect {
 		case .ask:
 			(try? await channel.origin()).map { .connected(origin: $0) } ?? .noPi
-		case .wait:
-			(try? await Task.sleep(for: .seconds(1))).map { .waited }
 		case .check(let origin):
 			.checked(checked(await checkKeptSignIn(on: origin, in: page)))
 		case .redeem(let origin):
 			.redeemed(await redeemed(origin, signIn))
-		case .open, .load, .reload, .hello, .giveAgain:
+		// The wait is `Pending.wait`'s, numbered; the rest are done at once.
+		case .wait, .open, .load, .reload, .hello, .giveAgain:
 			nil
 		}
 	}
@@ -276,6 +350,13 @@ final class PiWindowModel {
 		case .failed: return .failed
 		}
 	}
+
+	/// This window's owner link post under way: a run started again waits for it, so the sign-in the Pi gives is kept
+	/// in its document (owner, 2026-12-05), not for the turns queued before it (Astra, review round 52).
+	@ObservationIgnored private var post: Task<Redemption, Never>?
+
+	/// The page's navigations followed for the model's life (`follow`).
+	@ObservationIgnored private var follower: Task<Void, Never>?
 
 	/// The Pi's windows signing in with this one, while it does and a run does its steps.
 	@ObservationIgnored private var group: SignInGroup?
@@ -323,7 +404,10 @@ final class PiWindowModel {
 		else { return .failed }
 		// The post, once under way, ends: a window closed meanwhile still gives the group the sign-in the Pi gave.
 		let page = page
-		switch await Task(operation: { await redeem(link, on: origin, in: page) }).value {
+		let posting = Task { await redeem(link, on: origin, in: page) }
+		post = posting
+		defer { if post == posting { post = nil } }
+		switch await posting.value {
 		case .kept(let token):
 			group.kept = (origin, token)
 			return .kept
@@ -366,6 +450,9 @@ final class PiWindowModel {
 		// The values before the drag's area (`apply` follows the cover): the page's answers come from its new layout
 		// (Opus, review round 28).
 		bridge.update(areas)
+		// No run, no route loaded (a closed window's late measurement): the next run loads it. The geometry follows all
+		// the same (Astra, review round 53).
+		if case .measuring = state, pending == nil { return }
 		apply(.measured)
 	}
 
@@ -378,8 +465,11 @@ final class PiWindowModel {
 		// whoever develops the app reads (`log stream --level info --predicate 'subsystem == "com.earendil.pi"'`).
 		if next.state != before { Self.log.info("window: \(next.state.description, privacy: .public)") }
 		// A sign-in starts (also the run's): the results of the effects before belong to no window any more.
+		// A load waiting for the next run is for the document it was asked about: a commit since is another's (Astra,
+		// review round 54).
+		if case .committed = event { deferredLoad = nil }
 		let runStarted = if case .runStarted = event { true } else { false }
-		if runStarted || (!before.isSigningIn && next.state.isSigningIn) { signIns += 1 }
+		if (runStarted && next.state.isSigningIn) || (!before.isSigningIn && next.state.isSigningIn) { signIns += 1 }
 		machine = next
 		// A sign-in only counts while a run does its steps.
 		follow(signing: state.isSigningIn && pending != nil)
@@ -388,7 +478,8 @@ final class PiWindowModel {
 			break
 		case (_, .loading):
 			loadings += 1
-			pending?.yield(.slow(loading: loadings))
+			slowAt = .now + Self.slowAfter
+			pending?.yield(.slow(loading: loadings, at: slowAt, run: runs))
 		default:
 			break
 		}
@@ -396,24 +487,44 @@ final class PiWindowModel {
 		followCover()
 		for effect in effects {
 			switch effect {
-			case .open(let origin):
-				_ = page.load(URLRequest(url: origin.appending(path: signedInPath), timeoutInterval: CommandChannel.timeout / .seconds(1)))
-			case .load(let origin, let route): _ = page.load(Self.address(of: route, on: origin))
-			case .reload(let origin, let route):
-				// The current address only if it is one of the Pi's pages: after a crash before the route's document
-				// committed it is still the sign-in's, whose load the decider cancels now.
-				if let url = address, PageNavigation.sameOrigin(url, origin), Self.route(of: url) != nil {
-					_ = page.reload()
-				} else {
-					_ = page.load(Self.address(of: route, on: origin))
-				}
+			case .open, .load, .reload:
+				// With no run going on (the window gone, its model still held) a load waits for the next run (Astra,
+				// review round 53); a sign-in's starts over then anyway.
+				if pending == nil { deferredLoad = effect } else { start(effect) }
 			// None before the window was measured (the route loads only then; a hello owed meanwhile is sent then).
 			// One the silent bridge does not say cannot fail: it leaves no retry asking (Astra, review round 42).
 			case .hello: apply(bridge.hello().map { .said(hello: $0) } ?? .delivered)
 			case .giveAgain: drag?.giveAgain()
-			case .ask, .wait, .check, .redeem:
-				pending?.yield(.effect(effect, signIn: signIns))
+			case .wait:
+				waits += 1
+				pending?.yield(.wait(wait: waits, signIn: signIns, run: runs))
+			case .ask, .check, .redeem:
+				pending?.yield(.effect(effect, signIn: signIns, run: runs))
 			}
+		}
+	}
+
+	/// A load asked while no run went on, for the next run.
+	@ObservationIgnored private var deferredLoad: WindowState.Effect?
+
+	/// Starts the load `effect` asks for, instead of any load waiting.
+	private func start(_ effect: WindowState.Effect) {
+		deferredLoad = nil
+		switch effect {
+		case .open(let origin):
+			_ = page.load(URLRequest(url: origin.appending(path: signedInPath), timeoutInterval: CommandChannel.timeout / .seconds(1)))
+		case .load(let origin, let route):
+			_ = page.load(Self.address(of: route, on: origin))
+		case .reload(let origin, let route):
+			// The current address only if it is one of the Pi's pages: after a crash before the route's document
+			// committed it is still the sign-in's, whose load the decider cancels now.
+			if let url = address, PageNavigation.sameOrigin(url, origin), Self.route(of: url) != nil {
+				_ = page.reload()
+			} else {
+				_ = page.load(Self.address(of: route, on: origin))
+			}
+		default:
+			break
 		}
 	}
 
@@ -455,54 +566,82 @@ final class PiWindowModel {
 		navigation.allowed = state.navigations
 	}
 
-	/// Tells the state of the page's navigations, until the run ends or the page closes.
-	private func followNavigations(_ run: Int) async {
-		while !Task.isCancelled {
-			do {
-				for try await event in page.navigations {
-					guard run == runs else { return }
-					switch event {
-					case .startedProvisionalNavigation:
-						apply(.navigationStarted)
-					case .committed:
-						// The document before is gone, with its dialogs.
-						dialogs.cancelOpen()
-						// By the history's entry: `page.url` may be a load's not yet committed (Astra, review round
-						// 39).
-						let document = address.map { PageNavigation.sameOrigin($0, state.origin) } ?? false
-						apply(.committed(document: document, settled: true))
-					case .finished:
-						// The page's process ending reports one with no address first; `crashed` follows, and a
-						// document that said `ready` meanwhile must not be shown (measured, review round 38).
-						guard page.url != nil else { break }
-						// A load's end may come after the next navigation started: settled only if WebKit loads nothing
-						// more.
-						apply(.navigationEnded(settled: !page.isLoading))
-					case .receivedServerRedirect:
-						break
-					@unknown default:
-						break
+	/// Follows `page`'s navigations for `model`'s life, not a run's: the page and its navigations outlive a run, and a
+	/// run started again misses none (Astra, review round 52). Holds the model only while it tells it an event.
+	private static func follow(_ page: WebPage, for model: PiWindowModel) -> Task<Void, Never> {
+		Task { [weak model] in
+			while !Task.isCancelled {
+				do {
+					for try await event in page.navigations {
+						guard let model else { return }
+						model.navigated(event)
 					}
+					return
+				} catch WebPage.NavigationError.pageClosed {
+					return
+				} catch {
+					guard let model else { return }
+					model.failed(error)
 				}
-				return
-			} catch WebPage.NavigationError.pageClosed {
-				return
-			} catch WebPage.NavigationError.webContentProcessTerminated {
-				guard run == runs else { return }
-				// A sign-in's load ends with its process; a page's document is gone, not shown (a `ready` it said
-				// during a navigation would show it: Astra, review round 37).
-				if state.isSigningIn { apply(.navigationEnded(settled: !page.isLoading)) }
-				apply(.crashed)
-			} catch WebPage.NavigationError.failedProvisionalNavigation(let error) {
-				guard run == runs else { return }
-				navigationFailed(lost: Self.unreachable(error))
-			} catch {
-				// A load that failed after its commit: WebPage throws the URL error itself then. The document it cut
-				// off may never say `ready`.
-				guard run == runs else { return }
-				if Self.unreachable(error) { apply(.cutOff) }
-				navigationFailed(lost: false)
 			}
+		}
+	}
+
+	/// Tells the state of a navigation event of the page.
+	private func navigated(_ event: WebPage.NavigationEvent) {
+		switch event {
+		case .startedProvisionalNavigation:
+			// A reload waiting is the crashed document's: once another navigation started, its route (query and
+			// fragment too) loads instead. WebKit starts no reload after a navigation stopped (measured: no request,
+			// the page loading for good), and the history entry may change (Astra, review round 56).
+			if case .reload(let origin, let fallback) = deferredLoad {
+				deferredLoad = .load(origin: origin, route: route ?? fallback)
+			}
+			apply(.navigationStarted)
+		case .committed:
+			// The document before is gone, with its dialogs.
+			dialogs.cancelOpen()
+			// By the history's entry: `page.url` may be a load's not yet committed (Astra, review round 39).
+			let document = address.map { PageNavigation.sameOrigin($0, state.origin) } ?? false
+			apply(.committed(document: document, settled: true))
+		case .finished:
+			// The page's process ending reports one with no address first; `crashed` follows, and a document that said
+			// `ready` meanwhile must not be shown (measured, review round 38).
+			guard page.url != nil else { break }
+			// A load's end may come after the next navigation started: settled only if WebKit loads nothing more.
+			apply(.navigationEnded(settled: !page.isLoading))
+		case .receivedServerRedirect:
+			break
+		@unknown default:
+			break
+		}
+	}
+
+	/// Tells the state how a bridge script ended; a failure while the web view has no address is the page's process's
+	/// end, which `crashed` tells (WebKit clears the address before it fails the scripts).
+	private func scriptEnded(_ outcome: ScriptOutcome) {
+		switch outcome {
+		case .delivered: apply(.delivered)
+		case .failed where page.url == nil: break
+		case .failed: apply(.scriptFailed)
+		}
+	}
+
+	/// Tells the state of a navigation's failure.
+	private func failed(_ error: any Error) {
+		switch error {
+		case WebPage.NavigationError.webContentProcessTerminated:
+			// A sign-in's load ends with its process; a page's document is gone, not shown (a `ready` it said during a
+			// navigation would show it: Astra, review round 37).
+			if state.isSigningIn { apply(.navigationEnded(settled: !page.isLoading)) }
+			apply(.crashed)
+		case WebPage.NavigationError.failedProvisionalNavigation(let cause):
+			navigationFailed(lost: Self.unreachable(cause))
+		default:
+			// A load that failed after its commit: WebPage throws the URL error itself then. The document it cut off
+			// may never say `ready`.
+			if Self.unreachable(error) { apply(.cutOff) }
+			navigationFailed(lost: false)
 		}
 	}
 
@@ -511,6 +650,8 @@ final class PiWindowModel {
 	private func navigationFailed(lost: Bool) {
 		apply(.navigationEnded(settled: !page.isLoading))
 		if lost || state.lostThePi { apply(.lost(route: route)) }
+		// A load that waited for this navigation, still asked for: it committed nothing.
+		if let deferredLoad, pending != nil, case .loading = state, !page.isLoading { start(deferredLoad) }
 	}
 
 	/// Whether a failed load means the Pi is gone: it could not be reached, as the Windows app's `Unreachable` (not a
@@ -536,7 +677,7 @@ final class PiWindowModel {
 		case .ready(let sequence): apply(.ready(sequence: sequence))
 		case .pointer(let sequence, let ask, let control):
 			if state.takesAnswers(sequence) { drag?.take(PointerAnswer(ask: ask, control: control)) }
-		case .signedOut: apply(.signedOut)
+		case .signedOut(let sequence): apply(.signedOut(sequence: sequence))
 		case .route: break
 		}
 	}

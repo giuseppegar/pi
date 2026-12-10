@@ -585,6 +585,29 @@ describe("an apply's sweep and its base answer (D136, D172; ERNDL-1294 rounds 2 
 		plugins.close();
 	});
 
+	it("rebuilds a plugin whose .txt file (esbuild's default loader) changed with no event: the sweep reads it", async () => {
+		await deaf(async () => {
+			const root = await tempRoot();
+			await writePlugin(root, "a", {
+				"web.ts": 'import message from "./message.txt";\nexport const shown = message;',
+				"message.txt": "first_message",
+			});
+			const plugins = createPlugins(
+				{ roots: [root], kinds: { web: { platform: "browser", hostPackages: [] } }, onError: () => {} },
+				context,
+			);
+			const code = async () => {
+				const built = (await plugins.scripts("web", context))[0]!.built;
+				return built.kind === "script" ? built.source : built.errors.join("; ");
+			};
+			expect(await code()).toContain("first_message");
+			await writeFile(join(root, "a", "message.txt"), "other_message");
+			await plugins.apply([NO_PAGES], context);
+			expect(await code()).toContain("other_message");
+			plugins.close();
+		});
+	});
+
 	it("answers a base file saved just before the apply, with no event-loop turn between", async () => {
 		const root = await tempRoot();
 		const base = await realpath(await tempRoot());
@@ -1893,6 +1916,7 @@ describe("installs through the component", () => {
 			"a/package.json": JSON.stringify({ dependencies: { "format-probe": "1" } }),
 			"a/web.ts": 'export { format } from "format-probe";',
 		});
+		await settleFileEvents();
 		const plugins = createPlugins(
 			{ roots: [root], kinds: { web: { platform: "browser", hostPackages: [] } }, onError: () => {} },
 			context,
@@ -2071,6 +2095,33 @@ describe("plugins whose files move, and removed plugins (slice 12 fix round 2, S
 		await writeFile(join(root, "contracts", "contract.ts"), "export const c = 2;");
 		await waitFor(() => expect(plugins.state.value.set).toBe(true));
 		expect(plugins.state.value.dirty).toEqual([]);
+		plugins.close();
+	});
+
+	// ERNDL-1548 (ERNDL-1542 round 1, Astra 6): one content digest, another directory for `pluginFile`.
+	it("moves a plugin whose winning root's copy is removed to the next root's, its identical script evaluated for the new directory", async () => {
+		const [first, second] = [await tempRoot(), await tempRoot()];
+		const source = [
+			'import { constant, defineFacet, local, str } from "@earendil-works/chord";',
+			'import { pluginFile } from "@earendil-works/chord/plugins";',
+			'const Notes = local("test.notes", { version: 1, params: {}, members: { file: str() } });',
+			'export default defineFacet((host) => host.serve(Notes, () => ({ file: constant(pluginFile("notes.txt")) })));',
+		].join("\n");
+		for (const root of [first, second]) await writePlugin(root, "reader", { "worker.ts": source });
+		await settleFileEvents();
+		const plugins = createPlugins(
+			{ roots: [first, second], kinds: kindsOf(HOST_PACKAGES), onError: () => {} },
+			context,
+		);
+		const host = createHost({ onError: () => {} });
+		const Notes = local("test.notes", { version: 1, params: {}, members: { file: str() } });
+		await plugins.load(host, { kind: "worker", core: [], modules: HOST_PACKAGES }, context);
+		expect((await host.get(Notes, {}, context)).file.value).toBe(join(await realpath(first), "reader", "notes.txt"));
+		await rm(join(first, "reader"), { recursive: true });
+		await plugins.apply([plugins.step("worker", host)], context);
+		expect((await plugins.scripts("worker", context))[0]!.plugin.root).toBe(await realpath(second));
+		expect((await host.get(Notes, {}, context)).file.value).toBe(join(await realpath(second), "reader", "notes.txt"));
+		await host.close(context);
 		plugins.close();
 	});
 });
